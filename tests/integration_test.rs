@@ -8472,6 +8472,82 @@ fn test_side_effect_change_reaches_named_and_namespace_importers() {
   );
 }
 
+/// A tracker module, and files reaching the widget through an export unrelated
+/// to whatever the widget gains.
+const TRACKER: &str = "export function track() {\n  return 1;\n}\n\nexport function untrack() {\n  return 0;\n}\n\nexport type Tracked = { id: string };\n";
+const NAMED: &str = "import { unrelatedHelper } from \"./lib/widget\";\n\nexport function readHelper() {\n  return unrelatedHelper();\n}\n\nexport const namedLabel = \"named\";\n";
+const NAMED_SPEC: &str = "import { namedLabel } from \"./named\";\n\nnamedLabel.trim();\n";
+
+fn module_load_via_files(base_widget: &str, head_widget: &str) -> Vec<PathBuf> {
+  side_effect_via_files(
+    &[
+      ("lib/tracker.ts", TRACKER),
+      ("lib/widget.ts", base_widget),
+      ("named.ts", NAMED),
+      ("named.spec.ts", NAMED_SPEC),
+    ],
+    &[("lib/widget.ts", Some(head_widget))],
+  )
+}
+
+/// A static import of a module the file did not load before makes every file
+/// loading it load that module too (a bundle embeds it, its side effects run),
+/// whatever export they use.
+#[test]
+fn test_new_module_load_is_a_side_effect_change() {
+  let head = format!(
+    "import {{ track }} from \"./tracker\";\n{WIDGET}\nexport function trackWidget() {{\n  return track();\n}}\n"
+  );
+
+  assert_eq!(
+    module_load_via_files(WIDGET, &head),
+    paths(&["named.spec.ts", "named.ts"]),
+    "importing a module the file did not load reaches the importers of its other exports"
+  );
+}
+
+#[test]
+fn test_new_reexport_source_is_a_side_effect_change() {
+  let head = format!("{WIDGET}\nexport {{ track }} from \"./tracker\";\n");
+
+  assert_eq!(
+    module_load_via_files(WIDGET, &head),
+    paths(&["named.spec.ts", "named.ts"]),
+    "re-exporting from a module the file did not load reaches the importers of its other exports"
+  );
+}
+
+/// One more name from a module the file already loads changes nothing about what
+/// loading the file does: the change stays traced by symbol.
+#[test]
+fn test_new_name_from_loaded_module_is_not_a_side_effect_change() {
+  let base = format!(
+    "import {{ track }} from \"./tracker\";\n{WIDGET}\nexport function trackWidget() {{\n  return track();\n}}\n"
+  );
+  let head = format!(
+    "import {{ track, untrack }} from \"./tracker\";\n{WIDGET}\nexport function trackWidget() {{\n  return track();\n}}\n\nexport function untrackWidget() {{\n  return untrack();\n}}\n"
+  );
+
+  assert_eq!(
+    module_load_via_files(&base, &head),
+    paths(&[]),
+    "a new name imported from an already loaded module does not reach unrelated importers"
+  );
+}
+
+#[test]
+fn test_new_type_only_import_is_not_a_side_effect_change() {
+  let head = format!(
+    "import type {{ Tracked }} from \"./tracker\";\nimport {{ type Tracked as Other }} from \"./tracker\";\n{WIDGET}\nexport function describeTracked(tracked: Tracked, other: Other) {{\n  return tracked.id + other.id;\n}}\n"
+  );
+
+  assert_eq!(
+    module_load_via_files(WIDGET, &head),
+    paths(&[]),
+    "a type-only import is erased at compile time and loads nothing"
+  );
+}
+
 #[test]
 fn test_side_effect_imports_chain() {
   let via_files = side_effect_via_files(

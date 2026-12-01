@@ -298,6 +298,28 @@ fn find_affected_internal(
       &changed_file.replaced_lines
     };
 
+    // A changed line of a static import or re-export may make the file load a
+    // module it did not load at the base revision, which no symbol trace carries
+    // either: see `WorkspaceAnalyzer::loads_module_absent_from`.
+    let touches_module_load = !new_side_effect
+      && changed_file
+        .changed_lines
+        .iter()
+        .any(|&line| analyzer.is_module_load_line(file_path, line));
+
+    let has_removed_lines = !changed_file.deleted_lines.is_empty() || !replaced_lines.is_empty();
+    let base_source = if has_removed_lines || touches_module_load {
+      match git::get_file_at_revision(&config.cwd, &merge_base, file_path) {
+        Ok(base_source) => base_source,
+        Err(e) => {
+          debug!("Failed to read base revision of {:?}: {}", file_path, e);
+          None
+        }
+      }
+    } else {
+      None
+    };
+
     // Recover symbols removed by pure-deletion hunks. Their lines are gone from
     // the working tree, so `find_node_at_line` above (which reads the current
     // file) can't see them; instead we re-parse the file at the base revision
@@ -305,28 +327,28 @@ fn find_affected_internal(
     // what lets dependents of a deleted symbol — an object property, a `switch`
     // case, or a whole exported declaration — be traced. Consumers still import
     // the symbol in the current graph, so the traversal below reaches them.
-    let deleted_changes = if changed_file.deleted_lines.is_empty() && replaced_lines.is_empty() {
-      DeletedChanges::default()
-    } else {
-      match git::get_file_at_revision(&config.cwd, &merge_base, file_path) {
-        Ok(Some(base_source)) => analyzer.find_deleted_changes(
-          file_path,
-          &base_source,
-          &changed_file.deleted_lines,
-          replaced_lines,
-        ),
-        Ok(None) => DeletedChanges::default(),
-        Err(e) => {
-          debug!(
-            "Failed to read base revision of {:?} for deleted-symbol recovery: {}",
-            file_path, e
-          );
-          DeletedChanges::default()
-        }
-      }
+    let deleted_changes = match &base_source {
+      Some(base_source) if has_removed_lines => analyzer.find_deleted_changes(
+        file_path,
+        base_source,
+        &changed_file.deleted_lines,
+        replaced_lines,
+      ),
+      _ => DeletedChanges::default(),
     };
+    let new_module_load = touches_module_load
+      && base_source
+        .as_deref()
+        .is_some_and(|base_source| analyzer.loads_module_absent_from(file_path, base_source));
+    if new_module_load {
+      debug!(
+        "{:?} loads a module it did not load at the base revision",
+        file_path
+      );
+    }
     let deleted_symbols = &deleted_changes.symbols;
-    let has_side_effect_change = new_side_effect || deleted_changes.has_side_effect;
+    let has_side_effect_change =
+      new_side_effect || deleted_changes.has_side_effect || new_module_load;
     if !deleted_symbols.is_empty() {
       debug!(
         "Recovered {} deleted symbol(s) from base revision of {:?}: {:?}",

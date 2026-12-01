@@ -1993,6 +1993,106 @@ impl WorkspaceAnalyzer {
       })
   }
 
+  /// Whether `line` of an analyzed file belongs to a statement that loads another
+  /// module when the file is loaded: a static import or a re-export, type-only
+  /// ones aside. A cheap filter before [`WorkspaceAnalyzer::loads_module_absent_from`],
+  /// which needs the base revision.
+  pub fn is_module_load_line(&self, file_path: &Path, line: usize) -> bool {
+    let Some(file_data) = self.files.get(file_path) else {
+      return false;
+    };
+    let source = file_data.source();
+    let Some(line_start) = crate::utils::line_to_offset(source, line) else {
+      return false;
+    };
+    let line_end = crate::utils::line_to_offset(source, line + 1).unwrap_or(source.len());
+
+    file_data
+      .semantic()
+      .nodes()
+      .program()
+      .body
+      .iter()
+      .any(|statement| {
+        let span = statement.span();
+        (span.start as usize) < line_end
+          && (span.end as usize) > line_start
+          && Self::loaded_module(statement).is_some()
+      })
+  }
+
+  /// Whether an analyzed file statically loads a module that `base_source`, the
+  /// same file at the base revision, did not load. Loading the file then loads one
+  /// more module, for every file importing it and whatever that file uses: a
+  /// bundle embeds it, and its side effects run. Specifiers are compared as
+  /// written, so a module reached under a second spelling counts as new.
+  ///
+  /// `false` when the base revision does not parse: nothing can be compared.
+  pub fn loads_module_absent_from(&self, file_path: &Path, base_source: &str) -> bool {
+    let Some(file_data) = self.files.get(file_path) else {
+      return false;
+    };
+    let base_data = match Self::parse_source(file_path, base_source.to_string()) {
+      Ok(data) => data,
+      Err(e) => {
+        debug!("Failed to parse base revision of {:?}: {}", file_path, e);
+        return false;
+      }
+    };
+    let base_modules = Self::loaded_modules(&base_data);
+    Self::loaded_modules(file_data)
+      .iter()
+      .any(|module| !base_modules.contains(module))
+  }
+
+  /// Specifiers of the modules a file loads through its static imports and
+  /// re-exports.
+  fn loaded_modules(file_data: &FileSemanticData) -> FxHashSet<&str> {
+    file_data
+      .semantic()
+      .nodes()
+      .program()
+      .body
+      .iter()
+      .filter_map(Self::loaded_module)
+      .collect()
+  }
+
+  /// Specifier of the module `statement` loads at runtime, if it is a static
+  /// import or a re-export. A type-only one is erased at compile time and loads
+  /// nothing, as is one whose specifiers are all `type` (`import { type A }`),
+  /// the rule [`WorkspaceAnalyzer::binding_importers_of`] follows.
+  fn loaded_module<'s>(statement: &'s Statement) -> Option<&'s str> {
+    match statement {
+      Statement::ImportDeclaration(import_decl) => {
+        let loads = import_decl.import_kind.is_value()
+          && import_decl.specifiers.as_ref().is_none_or(|specifiers| {
+            specifiers.is_empty()
+              || specifiers.iter().any(|specifier| match specifier {
+                ImportDeclarationSpecifier::ImportSpecifier(spec) => spec.import_kind.is_value(),
+                _ => true,
+              })
+          });
+        loads.then(|| import_decl.source.value.as_str())
+      }
+      Statement::ExportNamedDeclaration(export_decl) => {
+        let source = export_decl.source.as_ref()?;
+        let loads = export_decl.export_kind.is_value()
+          && (export_decl.specifiers.is_empty()
+            || export_decl
+              .specifiers
+              .iter()
+              .any(|specifier| specifier.export_kind.is_value()));
+        loads.then(|| source.value.as_str())
+      }
+      Statement::ExportAllDeclaration(export_all) => export_all
+        .export_kind
+        .is_value()
+        .then(|| export_all.source.value.as_str()),
+      _ => None,
+    }
+  }
+
   fn is_side_effect_statement(statement: &Statement) -> bool {
     match statement {
       Statement::ImportDeclaration(import_decl) => {
