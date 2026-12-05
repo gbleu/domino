@@ -1902,13 +1902,13 @@ fn generate_details_html(report: &AffectedReport) -> String {
           };
           html.push_str(&format!(
             "File: <span class=\"code-path\">{}</span>{}",
-            file.display(),
+            html_escape(&file.display().to_string()),
             location
           ));
           if let Some(sym) = symbol {
             html.push_str(&format!(
               "<br/>Symbol: <span class=\"symbol\">{}</span>",
-              sym
+              html_escape(sym)
             ));
           }
           html.push_str("</div>");
@@ -1923,19 +1923,19 @@ fn generate_details_html(report: &AffectedReport) -> String {
           html.push_str("<div class=\"cause-details\">");
           html.push_str(&format!(
             "Symbol: <span class=\"symbol\">{}</span><br/>",
-            symbol
+            html_escape(symbol)
           ));
           html.push_str(&format!(
             "From project: <strong>{}</strong><br/>",
-            source_project
+            html_escape(source_project)
           ));
           html.push_str(&format!(
             "Source: <span class=\"code-path\">{}</span><br/>",
-            source_file.display()
+            html_escape(&source_file.display().to_string())
           ));
           html.push_str(&format!(
             "Imported in: <span class=\"code-path\">{}</span>",
-            via_file.display()
+            html_escape(&via_file.display().to_string())
           ));
           html.push_str("</div>");
         }
@@ -1948,15 +1948,15 @@ fn generate_details_html(report: &AffectedReport) -> String {
           html.push_str("<div class=\"cause-details\">");
           html.push_str(&format!(
             "Symbol: <span class=\"symbol\">{}</span><br/>",
-            symbol
+            html_escape(symbol)
           ));
           html.push_str(&format!(
             "Source: <span class=\"code-path\">{}</span><br/>",
-            source_file.display()
+            html_escape(&source_file.display().to_string())
           ));
           html.push_str(&format!(
             "Re-exported via: <span class=\"code-path\">{}</span>",
-            through_file.display()
+            html_escape(&through_file.display().to_string())
           ));
           html.push_str("</div>");
         }
@@ -1987,11 +1987,11 @@ fn generate_details_html(report: &AffectedReport) -> String {
           html.push_str("<div class=\"cause-details\">");
           html.push_str(&format!(
             "Asset: <span class=\"code-path\">{}</span><br/>",
-            asset_file.display()
+            html_escape(&asset_file.display().to_string())
           ));
           html.push_str(&format!(
             "Referenced in: <span class=\"code-path\">{}</span> (line {})",
-            referenced_in.display(),
+            html_escape(&referenced_in.display().to_string()),
             line
           ));
           html.push_str("</div>");
@@ -2004,11 +2004,11 @@ fn generate_details_html(report: &AffectedReport) -> String {
           html.push_str("<div class=\"cause-details\">");
           html.push_str(&format!(
             "Dependency: <span class=\"symbol\">{}</span><br/>",
-            dependency
+            html_escape(dependency)
           ));
           html.push_str(&format!(
             "Imported in: <span class=\"code-path\">{}</span>",
-            importing_file.display()
+            html_escape(&importing_file.display().to_string())
           ));
           html.push_str("</div>");
         }
@@ -2585,6 +2585,75 @@ mod tests {
     assert!(
       !html.contains("</script><img"),
       "script breakout survived into rendered HTML"
+    );
+  }
+
+  #[test]
+  fn details_html_escapes_every_cause_field() {
+    let evil = r#"<img src=x onerror="a&b">"#;
+    let report = AffectedReport {
+      projects: vec![make_project(
+        "app",
+        vec![
+          AffectCause::DirectChange {
+            file: PathBuf::from(evil),
+            symbol: Some(evil.to_string()),
+            line: 1,
+          },
+          AffectCause::ImportedSymbol {
+            source_project: evil.to_string(),
+            symbol: evil.to_string(),
+            via_file: PathBuf::from(evil),
+            source_file: PathBuf::from(evil),
+          },
+          AffectCause::ReExported {
+            through_file: PathBuf::from(evil),
+            symbol: evil.to_string(),
+            source_file: PathBuf::from(evil),
+          },
+          AffectCause::ImplicitDependency {
+            depends_on: evil.to_string(),
+          },
+          AffectCause::TargetConfigDependency {
+            depends_on: evil.to_string(),
+          },
+          AffectCause::AssetChange {
+            asset_file: PathBuf::from(evil),
+            referenced_in: PathBuf::from(evil),
+            line: 1,
+          },
+          AffectCause::LockfileChange {
+            dependency: evil.to_string(),
+            importing_file: PathBuf::from(evil),
+          },
+          AffectCause::TsconfigPathAlias {
+            alias: evil.to_string(),
+            importing_files: vec![PathBuf::from(evil)],
+            file_count: 1,
+          },
+          AffectCause::GlobalInvalidation {
+            file: PathBuf::from(evil),
+            named_input: evil.to_string(),
+          },
+        ],
+      )],
+      global_triggers: Vec::new(),
+      totals: empty_totals(),
+      version: env!("CARGO_PKG_VERSION"),
+      run_started_at_unix_secs: 0,
+    };
+
+    let html = generate_details_html(&report);
+    assert!(
+      !html.contains("<img"),
+      "unescaped markup in details: {html}"
+    );
+    assert_eq!(
+      html
+        .matches("&lt;img src=x onerror=&quot;a&amp;b&quot;&gt;")
+        .count(),
+      19,
+      "every dynamic field must be escaped exactly once: {html}"
     );
   }
 

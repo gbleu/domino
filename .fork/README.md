@@ -32,6 +32,7 @@ exempt: they land by force-push, and their commits against `main` are upstream's
 
 | Patch | Upstream PR | State |
 | --- | --- | --- |
+| `fix(report): escape every repository-derived field in the HTML report` | not submitted | worth sending; upstream interpolates paths and symbol names raw |
 | `fix(semantic): treat a newly loaded module as a side-effect change` | not submitted | worth sending with the side-effect patch; upstream traces a new binding import by symbol only at `v2.2.0` |
 | `fix(semantic): read the module through arguments and rest parameters of a .then callback` | not submitted | worth sending with the bound dynamic import patch |
 | `fix(semantic): trace the members read off a bound dynamic import` | not submitted | worth sending with the dynamic-import cascade patch; upstream still isolates named exports behind `import()` at `v2.2.1` |
