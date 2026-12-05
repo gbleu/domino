@@ -609,34 +609,32 @@ fn find_affected_internal(
           //   import diamondLottie from '../../../assets/lotties/analysis/diamond.json';
           // We need to find the local name (diamondLottie) and then trace all exports that use it
 
-          // Get the asset filename to match against import paths
-          let asset_filename = asset_path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("");
-
-          // Look for an import in this file that matches the asset path
-          let import_local_name = analyzer
+          // `matched_path` is the specifier the asset finder already resolved to
+          // this asset; a basename substring would also match `other-data.json`.
+          let import_local_names: Vec<String> = analyzer
             .imports
             .get(source_file_rel)
-            .and_then(|file_imports| {
-              file_imports.iter().find_map(|import| {
-                // Check if the import's from_module contains the asset filename.
-                // A side-effect import (`import "./styles.css"`) binds no name to
-                // trace; the referencing project is already marked above.
-                if !import.is_side_effect() && import.from_module.contains(asset_filename) {
-                  debug!(
-                    "Found import '{}' (local: '{}') matching asset '{}'",
-                    import.from_module, import.local_name, asset_filename
-                  );
-                  Some(import.local_name.clone())
-                } else {
-                  None
-                }
-              })
-            });
+            .map(|file_imports| {
+              file_imports
+                .iter()
+                .filter(|import| {
+                  // A side-effect import (`import "./styles.css"`) binds no name to
+                  // trace; the referencing project is already marked above.
+                  !import.is_side_effect() && import.from_module == reference.matched_path
+                })
+                .map(|import| import.local_name.clone())
+                .collect()
+            })
+            .unwrap_or_default();
 
-          if let Some(local_name) = import_local_name {
+          if import_local_names.is_empty() {
+            debug!(
+              "No import found for asset specifier '{}' in {:?}",
+              reference.matched_path, source_file_rel
+            );
+          }
+
+          for local_name in import_local_names {
             debug!(
               "Asset import local name: '{}' in {:?}",
               local_name, source_file_rel
@@ -729,11 +727,6 @@ fn find_affected_internal(
                 );
               }
             }
-          } else {
-            debug!(
-              "No import found for asset '{}' in {:?}",
-              asset_filename, source_file_rel
-            );
           }
         }
       }

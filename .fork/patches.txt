@@ -1,3 +1,4 @@
+fix(core): match asset imports by their resolved specifier | not submitted
 fix(assets): list sources from git so ignore files cannot hide them | not submitted
 fix(lockfile): resolve nested bun.lock keys to package names | not submitted
 fix(semantic): trace symbols renamed or removed by replacement hunks | not submitted
