@@ -18,6 +18,7 @@ use regex::Regex;
 use std::cell::RefCell;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use tracing::debug;
 
 /// Finds references to non-source assets in source files
@@ -96,31 +97,38 @@ impl AssetReferenceFinder {
       matchers.len()
     );
 
-    // Walk source files once using the ignore crate (respects .gitignore).
+    // Enumerate source files once, from git's file list so ignore files a
+    // change can edit cannot hide a tracked referencing source; outside a git
+    // repository, fall back to a walk that respects .gitignore.
     // NOTE: This intentionally walks the whole workspace rather than reusing
     // `WorkspaceAnalyzer::files` (already-parsed sources) — the analyzer only
     // collects files under each project's declared sourceRoot, while asset
     // references can legitimately live in source files outside any project's
     // sourceRoot (e.g. root-level scripts). Reusing `analyzer.files` would
     // silently narrow coverage compared to the previous per-asset behavior.
-    for entry in WalkBuilder::new(&self.cwd)
-      .hidden(false) // Include hidden files
-      .git_ignore(true) // Respect .gitignore
-      .git_exclude(true) // Respect .git/info/exclude
-      .build()
-      .filter_map(|e| e.ok())
-    {
-      let path = entry.path();
+    let candidates = self.git_files().unwrap_or_else(|| {
+      WalkBuilder::new(&self.cwd)
+        .hidden(false) // Include hidden files
+        .git_ignore(true) // Respect .gitignore
+        .git_exclude(true) // Respect .git/info/exclude
+        .build()
+        .filter_map(|e| e.ok())
+        .map(|e| e.into_path())
+        .collect()
+    });
+    for path in &candidates {
+      let path = path.as_path();
 
       // Skip directories and non-source files
       if path.is_dir() || !is_source_file(path) {
         continue;
       }
 
-      let content = match fs::read_to_string(path) {
-        Ok(c) => c,
+      let bytes = match fs::read(path) {
+        Ok(b) => b,
         Err(_) => continue, // Skip files we can't read
       };
+      let content = String::from_utf8_lossy(&bytes);
 
       // Match every asset's pattern against this file's content in one read.
       for (asset_path, file_name, pattern) in &matchers {
@@ -258,6 +266,45 @@ impl AssetReferenceFinder {
 
     Ok(pattern)
   }
+
+  /// Files git lists under `cwd`: every tracked file, whether or not an
+  /// ignore file matches it, plus untracked files git does not ignore.
+  /// `None` outside a git repository.
+  fn git_files(&self) -> Option<Vec<PathBuf>> {
+    let output = Command::new("git")
+      .args([
+        "ls-files",
+        "-z",
+        "--cached",
+        "--others",
+        "--exclude-standard",
+      ])
+      .current_dir(&self.cwd)
+      .output()
+      .ok()?;
+    if !output.status.success() {
+      return None;
+    }
+    Some(
+      output
+        .stdout
+        .split(|&b| b == 0)
+        .filter(|p| !p.is_empty())
+        .map(|p| self.cwd.join(git_path(p)))
+        .collect(),
+    )
+  }
+}
+
+#[cfg(unix)]
+fn git_path(bytes: &[u8]) -> PathBuf {
+  use std::os::unix::ffi::OsStrExt;
+  PathBuf::from(std::ffi::OsStr::from_bytes(bytes))
+}
+
+#[cfg(not(unix))]
+fn git_path(bytes: &[u8]) -> PathBuf {
+  PathBuf::from(String::from_utf8_lossy(bytes).into_owned())
 }
 
 #[cfg(test)]
@@ -529,5 +576,50 @@ export function Button() {}
       .remove(Path::new("src/components/orphan.json"))
       .unwrap();
     assert!(orphan_refs.is_empty());
+  }
+
+  #[test]
+  fn test_find_references_scans_ignored_tracked_and_non_utf8_sources() {
+    let temp = create_test_workspace();
+    let cwd = temp.path();
+    let git = |args: &[&str]| {
+      let status = Command::new("git")
+        .args(args)
+        .current_dir(cwd)
+        .status()
+        .unwrap();
+      assert!(status.success());
+    };
+    git(&["init", "-q"]);
+
+    fs::write(cwd.join("src/components/hero.html"), "<h1>Hero</h1>").unwrap();
+    fs::write(cwd.join(".gitignore"), "hero.component.ts\n").unwrap();
+    fs::write(cwd.join(".ignore"), "hero.component.ts\n").unwrap();
+    fs::write(
+      cwd.join("src/components/hero.component.ts"),
+      "export const t = './hero.html';\n",
+    )
+    .unwrap();
+    fs::write(
+      cwd.join("src/components/banner.ts"),
+      b"// \xff\nexport const t = './hero.html';\n",
+    )
+    .unwrap();
+    git(&["add", "-A"]);
+    git(&["add", "-f", "src/components/hero.component.ts"]);
+
+    let finder = AssetReferenceFinder::new(cwd);
+    let mut sources: Vec<_> = find_refs_for(&finder, Path::new("src/components/hero.html"))
+      .into_iter()
+      .map(|r| r.source_file)
+      .collect();
+    sources.sort();
+    assert_eq!(
+      sources,
+      vec![
+        PathBuf::from("src/components/banner.ts"),
+        PathBuf::from("src/components/hero.component.ts"),
+      ]
+    );
   }
 }
