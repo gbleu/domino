@@ -936,7 +936,7 @@ fn parse_bun_lockfile(content: &str) -> Result<LockfileData> {
         }
 
         packages.insert(
-          key.clone(),
+          bun_key_to_path(key),
           PackageInfo {
             version,
             dependencies: deps,
@@ -957,6 +957,26 @@ fn parse_bun_lockfile(content: &str) -> Result<LockfileData> {
     packages,
     integrity_scope: None,
   })
+}
+
+/// Bun keys a nested instance by its parent path (`debug/ms`); rewrite it as an
+/// npm-style path so `package_name_from_key` yields the bare name (`ms`).
+fn bun_key_to_path(key: &str) -> String {
+  let mut path = String::with_capacity(key.len());
+  let mut segments = key.split('/');
+  while let Some(segment) = segments.next() {
+    if !path.is_empty() {
+      path.push_str("/node_modules/");
+    }
+    path.push_str(segment);
+    if segment.starts_with('@') {
+      if let Some(name) = segments.next() {
+        path.push('/');
+        path.push_str(name);
+      }
+    }
+  }
+  path
 }
 
 // ---------------------------------------------------------------------------
@@ -2405,6 +2425,39 @@ lib-a@^1.0.0:
     let data = parse_bun_lockfile(content).unwrap();
     assert!(data.direct_dependencies.contains("lib-a"));
     assert_eq!(data.packages["lib-a"].version, "lib-a@1.0.0");
+  }
+
+  #[test]
+  fn test_bun_nested_key_change_resolves_to_direct_dep() {
+    let base = r#"{
+      "lockfileVersion": 1,
+      "workspaces": { "": { "dependencies": { "lib-a": "^1.0.0" } } },
+      "packages": {
+        "lib-a": ["lib-a@1.0.0", "", { "lib-nested-1": "^1.0.0", "@scope/lib-b": "^1.0.0" }],
+        "lib-nested-1": ["lib-nested-1@2.0.0"],
+        "lib-a/lib-nested-1": ["lib-nested-1@1.0.0"],
+        "lib-a/@scope/lib-b": ["@scope/lib-b@1.0.0"]
+      }
+    }"#;
+    let previous = parse_bun_lockfile(base).unwrap();
+    let current = parse_bun_lockfile(
+      &base
+        .replace("lib-nested-1@1.0.0", "lib-nested-1@1.0.1")
+        .replace("@scope/lib-b@1.0.0", "@scope/lib-b@1.0.1"),
+    )
+    .unwrap();
+
+    let changed = diff_lockfiles(&current, &previous);
+    assert_eq!(
+      changed,
+      FxHashSet::from_iter(["lib-nested-1".to_string(), "@scope/lib-b".to_string()])
+    );
+    let affected = resolve_to_direct_deps(
+      &changed,
+      &build_reverse_dep_graph(&current),
+      &current.direct_dependencies,
+    );
+    assert!(affected.contains("lib-a"));
   }
 
   // --- bun error cases ---
