@@ -1,3 +1,4 @@
+fix(git): split the diff only at line-start file headers | not submitted
 fix(report): escape every repository-derived field in the HTML report | not submitted
 fix(semantic): treat a newly loaded module as a side-effect change | not submitted
 fix(semantic): read the module through arguments and rest parameters of a .then callback | not submitted

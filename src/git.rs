@@ -113,7 +113,12 @@ pub fn get_diff(repo_path: &Path, base: &str, head: Option<&str>) -> Result<Stri
     cmd.arg(base);
   }
 
-  cmd.arg("--unified=0").arg("--relative");
+  cmd.args([
+    "--unified=0",
+    "--relative",
+    "--no-ext-diff",
+    "--no-textconv",
+  ]);
 
   let output = cmd
     .current_dir(repo_path)
@@ -201,8 +206,9 @@ fn parse_diff(diff: &str) -> Result<Vec<ChangedFile>> {
   let file_regex = &*FILE_RE;
   let line_regex = &*LINE_RE;
 
+  let diff = format!("\n{}", diff);
   let changed_files: Vec<ChangedFile> = diff
-    .split("diff --git")
+    .split("\ndiff --git")
     .skip(1) // Skip the first empty split
     .filter_map(|file_diff| {
       // Extract file path (from the "a/" side of the diff header)
@@ -644,6 +650,25 @@ index 1234567..abcdefg 100644
     let result = parse_diff(diff).unwrap();
     assert_eq!(result.len(), 1);
     assert_eq!(result[0].changed_lines, vec![1]);
+  }
+
+  #[test]
+  fn test_parse_diff_ignores_diff_marker_inside_content() {
+    let diff = r#"diff --git a/src/foo.ts b/src/foo.ts
+index 1234567..abcdefg 100644
+--- a/src/foo.ts
++++ b/src/foo.ts
+@@ -1,0 +2 @@
++// diff --git a/zz b/zz
+@@ -10 +11 @@
+-export const foo = 1;
++export const foo = 2;
+"#;
+
+    let result = parse_diff(diff).unwrap();
+    assert_eq!(result.len(), 1);
+    assert_eq!(result[0].file_path.to_str().unwrap(), "src/foo.ts");
+    assert_eq!(result[0].changed_lines, vec![2, 11]);
   }
 
   /// A pure-deletion hunk (`+Z,0`) records its *old-side* lines in
