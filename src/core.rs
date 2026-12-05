@@ -311,13 +311,7 @@ fn find_affected_internal(
     let new_side_effect = symbols_by_line
       .iter()
       .any(|(line, symbols)| symbols.is_empty() && analyzer.is_side_effect_line(file_path, *line));
-    // The old side of replacement hunks is only checked for a removed side
-    // effect, so it is not needed once the new side shows one.
-    let replaced_lines: &[usize] = if new_side_effect {
-      &[]
-    } else {
-      &changed_file.replaced_lines
-    };
+    let replaced_lines: &[usize] = &changed_file.replaced_lines;
 
     // A changed line of a static import or re-export may make the file load a
     // module it did not load at the base revision, which no symbol trace carries
@@ -414,8 +408,12 @@ fn find_affected_internal(
         }
 
         // Deleted symbols have no surviving new-side line; record them at line 0
-        // so the report still explains why the owning package is affected.
-        for symbol in deleted_symbols {
+        // so the report still explains why the owning package is affected. A
+        // replacement hunk also recovers names that survive on the new side.
+        for symbol in deleted_symbols
+          .iter()
+          .filter(|s| !symbols_by_line.iter().any(|(_, syms)| syms.contains(s)))
+        {
           project_causes
             .entry(pkg.clone())
             .or_default()
