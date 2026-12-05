@@ -32,6 +32,7 @@ exempt: they land by force-push, and their commits against `main` are upstream's
 
 | Patch | Upstream PR | State |
 | --- | --- | --- |
+| `fix(assets): list sources from git so ignore files cannot hide them` | not submitted | worth sending; upstream walks with ignore rules a change can edit |
 | `fix(lockfile): resolve nested bun.lock keys to package names` | not submitted | worth sending; upstream reads nested bun keys as package names |
 | `fix(semantic): trace symbols renamed or removed by replacement hunks` | not submitted | worth sending with the replacement-hunk patch |
 | `fix(lockfile): walk past direct dependencies to their dependents` | not submitted | worth sending; upstream stops at the first direct dependency |
