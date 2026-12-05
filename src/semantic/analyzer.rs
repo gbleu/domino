@@ -2068,9 +2068,8 @@ impl WorkspaceAnalyzer {
   /// side-effect statement (removing `import "./setup"`, say) sets
   /// [`DeletedChanges::has_side_effect`], with the same rule as
   /// [`WorkspaceAnalyzer::is_side_effect_line`]. `replaced_lines`, the old side
-  /// of replacement hunks, are checked for that alone: the symbols they resolve
-  /// to are not recovered, so a symbol renamed or removed by a replacement hunk
-  /// is not traced.
+  /// of replacement hunks, are resolved the same way, so a symbol renamed or
+  /// removed by a replacement hunk is traced under its old name.
   pub fn find_deleted_changes(
     &self,
     file_path: &Path,
@@ -2091,29 +2090,20 @@ impl WorkspaceAnalyzer {
       }
     };
 
-    // Deleted lines recover symbols; replaced lines only a removed side effect.
-    let lines = deleted_lines
-      .iter()
-      .map(|&line| (line, true))
-      .chain(replaced_lines.iter().map(|&line| (line, false)));
-    for (line, recover_symbols) in lines {
-      if !recover_symbols && changes.has_side_effect {
-        break;
-      }
+    for &line in deleted_lines.iter().chain(replaced_lines) {
       match Self::find_top_level_symbols(&file_data, line, 0) {
         Ok(names) if names.is_empty() => {
           if !changes.has_side_effect && Self::is_top_level_side_effect_at_line(&file_data, line) {
             changes.has_side_effect = true;
           }
         }
-        Ok(names) if recover_symbols => {
+        Ok(names) => {
           for name in names {
             if !changes.symbols.contains(&name) {
               changes.symbols.push(name);
             }
           }
         }
-        Ok(_) => {}
         Err(e) => debug!(
           "Error resolving symbol at base line {} in {:?}: {}",
           line, file_path, e
@@ -3193,6 +3183,18 @@ export const Kept = 2;
     let changes =
       analyzer.find_deleted_changes(Path::new("x.ts"), "export const A = 1;\n", &[], &[]);
     assert_eq!(changes, DeletedChanges::default());
+  }
+
+  #[test]
+  fn test_find_deleted_changes_replaced_lines_recover_renamed_symbol() {
+    let base_source = "export function foo() {\n  return 1;\n}\n";
+    let profiler = Arc::new(Profiler::new(false));
+    let analyzer =
+      WorkspaceAnalyzer::new(vec![], Path::new("."), profiler).expect("Failed to create analyzer");
+
+    let changes = analyzer.find_deleted_changes(Path::new("lib.ts"), base_source, &[], &[1]);
+    assert_eq!(changes.symbols, vec!["foo".to_string()]);
+    assert!(!changes.has_side_effect);
   }
 
   #[test]

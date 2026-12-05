@@ -32,6 +32,7 @@ exempt: they land by force-push, and their commits against `main` are upstream's
 
 | Patch | Upstream PR | State |
 | --- | --- | --- |
+| `fix(semantic): trace symbols renamed or removed by replacement hunks` | not submitted | worth sending with the replacement-hunk patch |
 | `fix(lockfile): walk past direct dependencies to their dependents` | not submitted | worth sending; upstream stops at the first direct dependency |
 | `fix(semantic): keep a source file with invalid UTF-8 in the analysis` | not submitted | worth sending; upstream drops the file with a warning |
 | `fix(git): split the diff only at line-start file headers` | not submitted | worth sending; upstream splits on the substring anywhere |
