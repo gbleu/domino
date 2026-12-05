@@ -659,7 +659,7 @@ impl WorkspaceAnalyzer {
   /// Parse a single file independently, returning all data needed for the merge phase.
   /// This is a pure function with no `&self` — safe to call from parallel iterators.
   fn parse_single_file(file_path: &Path, relative_path: PathBuf) -> Result<ParseResult> {
-    let source = strip_bom(fs::read_to_string(file_path)?);
+    let source = strip_bom(String::from_utf8_lossy(&fs::read(file_path)?).into_owned());
 
     let source_type = SourceType::from_path(file_path)
       .unwrap_or_else(|_| SourceType::default().with_typescript(true));
@@ -2781,6 +2781,24 @@ enum Color { Red, Green, x }
       symbols_per_line("bom-crlf.ts", source, 3),
       names(&["a", "b", "c"])
     );
+  }
+
+  #[test]
+  fn parse_single_file_keeps_imports_when_file_has_invalid_utf8() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("app.ts");
+    let mut bytes = b"// caf\xFF\n".to_vec();
+    bytes.extend_from_slice(b"import { helper } from './utils';\n");
+    bytes.extend_from_slice(b"export const run = () => helper();\n");
+    fs::write(&path, bytes).unwrap();
+
+    let result = WorkspaceAnalyzer::parse_single_file(&path, PathBuf::from("app.ts")).unwrap();
+
+    assert!(result
+      .imports
+      .iter()
+      .any(|i| i.imported_name == "helper" && i.from_module == "./utils"));
+    assert!(result.exports.iter().any(|e| e.exported_name == "run"));
   }
 
   #[test]
