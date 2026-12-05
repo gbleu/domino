@@ -1,3 +1,4 @@
+fix(lockfile): walk past direct dependencies to their dependents | not submitted
 fix(semantic): keep a source file with invalid UTF-8 in the analysis | not submitted
 fix(git): split the diff only at line-start file headers | not submitted
 fix(report): escape every repository-derived field in the HTML report | not submitted
