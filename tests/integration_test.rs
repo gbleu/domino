@@ -10141,3 +10141,42 @@ fn test_default_export_change_does_not_reach_namespace_of_wildcard_barrel() {
     );
   }
 }
+
+/// Asset imports are matched to the reference's resolved specifier, not by
+/// basename substring: `./other-data.json` must not shadow `./data.json`.
+#[test]
+fn test_asset_import_matched_by_specifier_not_basename_substring() {
+  let (_tmp, root, config) = scaffold_lib_app_repo(
+    r#"import other from './other-data.json';
+import data from './data.json';
+
+export function unused() {
+  return other;
+}
+
+export function widget() {
+  return data;
+}
+"#,
+  );
+  fs::write(root.join("libs/lib/src/data.json"), r#"{ "v": 1 }"#).unwrap();
+  fs::write(root.join("libs/lib/src/other-data.json"), r#"{ "v": 1 }"#).unwrap();
+  git_in(&root, &["add", "."]);
+  git_in(&root, &["commit", "-m", "add assets"]);
+
+  git_in(&root, &["checkout", "-b", "feature"]);
+  fs::write(root.join("libs/lib/src/data.json"), r#"{ "v": 2 }"#).unwrap();
+  git_in(&root, &["add", "."]);
+  git_in(&root, &["commit", "-m", "change data"]);
+
+  let profiler = Arc::new(Profiler::new(false));
+  let affected = find_affected(config, profiler)
+    .expect("find_affected failed")
+    .affected_projects;
+
+  assert!(
+    affected.contains(&"app".to_string()),
+    "app imports `widget`, which uses the changed data.json. Got: {:?}",
+    affected
+  );
+}
