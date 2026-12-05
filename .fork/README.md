@@ -32,6 +32,7 @@ exempt: they land by force-push, and their commits against `main` are upstream's
 
 | Patch | Upstream PR | State |
 | --- | --- | --- |
+| `fix(lockfile): walk past direct dependencies to their dependents` | not submitted | worth sending; upstream stops at the first direct dependency |
 | `fix(semantic): keep a source file with invalid UTF-8 in the analysis` | not submitted | worth sending; upstream drops the file with a warning |
 | `fix(git): split the diff only at line-start file headers` | not submitted | worth sending; upstream splits on the substring anywhere |
 | `fix(report): escape every repository-derived field in the HTML report` | not submitted | worth sending; upstream interpolates paths and symbol names raw |

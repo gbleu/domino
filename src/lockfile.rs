@@ -996,19 +996,19 @@ pub fn resolve_to_direct_deps(
   for pkg in changed_packages {
     if direct_deps.contains(pkg) {
       result.insert(pkg.clone());
-    } else {
-      let mut queue = vec![pkg.as_str()];
-      let mut visited = FxHashSet::default();
-      visited.insert(pkg.as_str());
+    }
+    let mut queue = vec![pkg.as_str()];
+    let mut visited = FxHashSet::default();
+    visited.insert(pkg.as_str());
 
-      while let Some(current) = queue.pop() {
-        if let Some(parents) = reverse_graph.get(current) {
-          for parent in parents {
-            if direct_deps.contains(*parent) {
-              result.insert((*parent).to_string());
-            } else if visited.insert(parent) {
-              queue.push(parent);
-            }
+    while let Some(current) = queue.pop() {
+      if let Some(parents) = reverse_graph.get(current) {
+        for parent in parents {
+          if direct_deps.contains(*parent) {
+            result.insert((*parent).to_string());
+          }
+          if visited.insert(parent) {
+            queue.push(parent);
           }
         }
       }
@@ -2534,6 +2534,17 @@ lib-a@^1.0.0:
 
     let result = resolve_to_direct_deps(&changed, &graph, &direct);
     assert!(result.is_empty());
+  }
+
+  #[test]
+  fn test_resolve_direct_dep_depending_on_changed_direct_dep() {
+    let changed = FxHashSet::from_iter(["lib-b".to_string()]);
+    let direct = FxHashSet::from_iter(["lib-a".to_string(), "lib-b".to_string()]);
+    let graph = FxHashMap::from_iter([("lib-b", FxHashSet::from_iter(["lib-a"]))]);
+
+    let result = resolve_to_direct_deps(&changed, &graph, &direct);
+    assert!(result.contains("lib-a"));
+    assert!(result.contains("lib-b"));
   }
 
   // --- diff ---
