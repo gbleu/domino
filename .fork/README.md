@@ -32,6 +32,7 @@ exempt: they land by force-push, and their commits against `main` are upstream's
 
 | Patch | Upstream PR | State |
 | --- | --- | --- |
+| `fix(resolve): follow package.json exports and main to workspace sources` | not submitted | worth sending with the bare-specifier asset patch; upstream maps a package name to its `src/` only |
 | `fix(core): match asset imports by their resolved specifier` | not submitted | worth sending with the bare-specifier asset patch |
 | `fix(assets): list sources from git so ignore files cannot hide them` | not submitted | worth sending; upstream walks with ignore rules a change can edit |
 | `fix(lockfile): resolve nested bun.lock keys to package names` | not submitted | worth sending; upstream reads nested bun keys as package names |

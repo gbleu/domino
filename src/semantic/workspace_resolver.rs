@@ -1,7 +1,8 @@
+use super::package_exports::{is_declaration, PackageIndex};
 use super::resolve_options::{create_resolve_options, is_workspace_specifier};
 use super::tsconfig_paths::TsconfigPaths;
 use crate::types::Project;
-use oxc_resolver::Resolver;
+use oxc_resolver::{AliasValue, Resolver};
 use rustc_hash::FxHashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
@@ -27,12 +28,19 @@ type TsconfigCandidateCache = RwLock<FxHashMap<PathBuf, Vec<PathBuf>>>;
 /// aliases declared only there. Those are tried after the ancestor's, never instead of it:
 /// a specifier that resolves today keeps resolving through the same config.
 ///
+/// A workspace package then resolves through its `package.json` `exports` or `main` when
+/// they lead to its sources. They often name build output instead, which is not analysed,
+/// so in that case the import keeps resolving to the package's `src/` directory.
+///
 /// `Sync`: the import index resolves in parallel, so both caches sit behind locks.
 pub(crate) struct WorkspaceResolver {
   cwd: PathBuf,
   projects: Vec<Project>,
   root_path_prefixes: Vec<String>,
   resolver: Resolver,
+  /// `resolver` with the package names ignored, so only a tsconfig alias resolves one.
+  tsconfig_resolver: Resolver,
+  packages: PackageIndex,
   candidates_by_directory: TsconfigCandidateCache,
   paths_by_tsconfig: TsconfigPathsCache,
 }
@@ -44,8 +52,16 @@ impl WorkspaceResolver {
     // whole workspace resolve to nothing. Every other cwd comparison below assumes the same
     // footing.
     let cwd = std::path::absolute(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    let options = create_resolve_options(&cwd, &projects);
+    let mut tsconfig_options = options.clone();
+    for (_, targets) in &mut tsconfig_options.alias {
+      *targets = vec![AliasValue::Ignore];
+    }
+    let resolver = Resolver::new(options);
     Self {
-      resolver: Resolver::new(create_resolve_options(&cwd, &projects)),
+      tsconfig_resolver: resolver.clone_with_options(tsconfig_options),
+      resolver,
+      packages: PackageIndex::from_projects(&cwd, &projects),
       cwd,
       projects,
       root_path_prefixes,
@@ -63,13 +79,7 @@ impl WorkspaceResolver {
 
     if !is_relative_specifier(specifier) {
       for paths in self.tsconfig_paths_for(context) {
-        let aliased = paths
-          .candidates(specifier)
-          .into_iter()
-          .find_map(|candidate| {
-            let resolution = self.resolver.resolve(context, candidate.to_str()?).ok()?;
-            self.workspace_relative(resolution.path())
-          });
+        let aliased = self.resolve_alias(context, &paths, specifier);
         if aliased.is_some() {
           return aliased;
         }
@@ -80,10 +90,65 @@ impl WorkspaceResolver {
       return None;
     }
 
+    let configured = self.resolve_configured(context, specifier);
+    let Some(declared) = self.packages.declared_targets(specifier) else {
+      return configured;
+    };
+    let locate = |target: &PathBuf| self.resolve_path(context, &self.cwd.join(target));
+    let files: Vec<PathBuf> = declared.all.iter().filter_map(locate).collect();
+
+    // Conditions can name several sources (`node` and `browser` entries, say) while an
+    // import resolves to one file, so one already reached is kept.
+    if configured
+      .as_ref()
+      .is_some_and(|file| declared.is_source(file) && files.contains(file))
+    {
+      return configured;
+    }
+
+    let node_source = declared
+      .node
+      .as_ref()
+      .and_then(locate)
+      .filter(|file| declared.is_source(file));
+    if node_source.is_some() && self.tsconfig_resolver.resolve(context, specifier).is_err() {
+      return node_source;
+    }
+
+    configured
+      .as_ref()
+      .filter(|file| !declared.is_build_output(file))
+      .or_else(|| files.iter().find(|file| declared.is_source(file)))
+      .or(configured.as_ref())
+      .or_else(|| files.iter().find(|file| !is_declaration(file)))
+      .or_else(|| files.first())
+      .cloned()
+  }
+
+  /// Resolution through `tsconfig.base.json` and the aliases from each package name to
+  /// its source directory.
+  fn resolve_configured(&self, context: &Path, specifier: &str) -> Option<PathBuf> {
     match self.resolver.resolve(context, specifier) {
       Ok(resolution) => self.workspace_relative(resolution.path()),
       Err(_) => super::simple_resolve_relative(&self.cwd, context, specifier),
     }
+  }
+
+  fn resolve_alias(
+    &self,
+    context: &Path,
+    paths: &TsconfigPaths,
+    specifier: &str,
+  ) -> Option<PathBuf> {
+    paths
+      .candidates(specifier)
+      .into_iter()
+      .find_map(|candidate| self.resolve_path(context, &candidate))
+  }
+
+  fn resolve_path(&self, context: &Path, path: &Path) -> Option<PathBuf> {
+    let resolution = self.resolver.resolve(context, path.to_str()?).ok()?;
+    self.workspace_relative(resolution.path())
   }
 
   fn workspace_relative(&self, path: &Path) -> Option<PathBuf> {
@@ -233,6 +298,8 @@ fn write_candidate_cache(cache: &TsconfigCandidateCache, key: PathBuf, value: Ve
 #[cfg(test)]
 mod tests {
   use super::*;
+  use crate::semantic::package_exports::normalize as normalize_path;
+  use serde_json::json;
   use std::fs;
   use tempfile::TempDir;
 
@@ -662,5 +729,330 @@ mod tests {
       None,
       "a package without `imports` does not inherit another package's"
     );
+  }
+
+  /// `packages/lib`, published as `@acme/lib`, holding `files` and `manifest`'s fields.
+  fn package_workspace(manifest: serde_json::Value, files: &[&str]) -> (TempDir, Vec<Project>) {
+    let tmp = TempDir::new().unwrap();
+    let mut manifest = manifest;
+    manifest["name"] = "@acme/lib".into();
+    let manifest = manifest.to_string();
+    let sources = files.iter().map(|file| (*file, "export const v = 1;"));
+    for (file, content) in sources.chain([
+      ("package.json", manifest.as_str()),
+      (
+        "../app/src/main.ts",
+        "import { v } from '@acme/lib/feature';\nv;",
+      ),
+    ]) {
+      let path = normalize_path(&tmp.path().join("packages/lib").join(file));
+      fs::create_dir_all(path.parent().unwrap()).unwrap();
+      fs::write(path, content).unwrap();
+    }
+    let projects = [("@acme/lib", "packages/lib"), ("@acme/app", "packages/app")]
+      .map(|(name, root)| Project {
+        name: name.to_string(),
+        root: PathBuf::from(root),
+        source_root: PathBuf::from(root),
+        ts_config: None,
+        implicit_dependencies: vec![],
+        config_dependencies: vec![],
+        targets: vec![],
+      })
+      .to_vec();
+    (tmp, projects)
+  }
+
+  fn resolve_package(
+    manifest: serde_json::Value,
+    files: &[&str],
+    specifier: &str,
+  ) -> Option<String> {
+    let (tmp, projects) = package_workspace(manifest, files);
+    let cwd = tmp.path().canonicalize().unwrap();
+    WorkspaceResolver::new(&cwd, projects, vec![])
+      .resolve(Path::new("packages/app/src/main.ts"), specifier)
+      .map(|path| path.to_string_lossy().replace('\\', "/"))
+      .map(|path| path.replacen("packages/lib/", "", 1))
+  }
+
+  #[test]
+  fn test_package_exports_and_main_lead_to_sources() {
+    let files = &[
+      "src/index.ts",
+      "src/x.ts",
+      "src/legacy.cts",
+      "src/feature.ts",
+    ];
+    for (manifest, specifier) in [
+      (json!({"exports": "./src/x.ts"}), "@acme/lib"),
+      (
+        json!({"exports": {"./feature": "./src/x.ts"}}),
+        "@acme/lib/feature",
+      ),
+      (
+        json!({"exports": {"./feature": "./src/x.js"}}),
+        "@acme/lib/feature",
+      ),
+      (
+        json!({"exports": {"./feature": ["./src/x.ts"]}}),
+        "@acme/lib/feature",
+      ),
+      (
+        json!({"exports": {"./features/*": "./src/*.ts"}}),
+        "@acme/lib/features/x",
+      ),
+      (
+        json!({"exports": {"require": "./src/legacy.cts", "import": "./src/x.ts", "default": "./src/legacy.cts"}}),
+        "@acme/lib",
+      ),
+      (
+        json!({"exports": {".": {"browser": "./src/legacy.cts", "node": {"import": "./src/x.ts"}}}}),
+        "@acme/lib",
+      ),
+      (json!({"main": "./src/x"}), "@acme/lib"),
+      (json!({"main": "./src/legacy.cts"}), "@acme/lib/src/x"),
+    ] {
+      assert_eq!(
+        resolve_package(manifest.clone(), files, specifier).as_deref(),
+        Some("src/x.ts"),
+        "{specifier} with {manifest}"
+      );
+    }
+  }
+
+  /// Build output may exist on a developer's disk and never on CI, so it must not change
+  /// what an import resolves to when the sources answer.
+  #[test]
+  fn test_package_build_output_falls_back_to_src() {
+    let files = &[
+      "src/index.ts",
+      "src/index.d.ts",
+      "src/browser.ts",
+      "src/feature.ts",
+      "dist/index.js",
+      "dist/feature.js",
+    ];
+    for (manifest, specifier, expected) in [
+      (
+        json!({"exports": "./dist/index.js"}),
+        "@acme/lib",
+        "src/index.ts",
+      ),
+      (
+        json!({"main": "./dist/index.js"}),
+        "@acme/lib",
+        "src/index.ts",
+      ),
+      (
+        json!({"exports": {"./feature": "./dist/feature.js"}}),
+        "@acme/lib/feature",
+        "src/feature.ts",
+      ),
+      (
+        json!({"exports": {"browser": "./src/browser.ts", "import": "./dist/index.js", "default": "./src/browser.ts"}}),
+        "@acme/lib",
+        "src/index.ts",
+      ),
+      (
+        json!({"exports": "./src/index.d.ts"}),
+        "@acme/lib",
+        "src/index.ts",
+      ),
+      (
+        json!({"types": "./src/browser.ts"}),
+        "@acme/lib",
+        "src/index.ts",
+      ),
+      (
+        json!({"exports": {"node": "./src/browser.ts", "default": "./src/index.ts"}}),
+        "@acme/lib",
+        "src/index.ts",
+      ),
+    ] {
+      assert_eq!(
+        resolve_package(manifest.clone(), files, specifier).as_deref(),
+        Some(expected),
+        "{specifier} with {manifest}"
+      );
+    }
+  }
+
+  #[test]
+  fn test_package_targets_used_when_src_has_no_match() {
+    for (manifest, files, specifier, expected) in [
+      (
+        json!({"main": "./dist/x.js", "exports": "./lib/x.ts"}),
+        vec!["lib/x.ts", "dist/x.js"],
+        "@acme/lib",
+        "lib/x.ts",
+      ),
+      (
+        json!({"exports": {"types": "./lib/x.d.ts", "require": "./lib/x.cjs", "import": "./lib/x.js"}}),
+        vec!["lib/x.d.ts", "lib/x.cjs", "lib/x.js"],
+        "@acme/lib",
+        "lib/x.js",
+      ),
+      (
+        json!({}),
+        vec!["src/x.ts", "index.js"],
+        "@acme/lib",
+        "index.js",
+      ),
+      (
+        json!({}),
+        vec!["src/x.ts"],
+        "@acme/lib/src/x.ts",
+        "src/x.ts",
+      ),
+      (
+        json!({"exports": {"./feature": {"import": "./dist/x.js", "source": "./src/x.ts"}}}),
+        vec!["src/x.ts", "dist/x.js"],
+        "@acme/lib/feature",
+        "src/x.ts",
+      ),
+      (
+        json!({"main": "./dist/index.js", "source": "./lib/index.ts"}),
+        vec!["lib/index.ts", "dist/index.js"],
+        "@acme/lib",
+        "lib/index.ts",
+      ),
+      (
+        json!({"main": "./index.js", "types": "./types.ts"}),
+        vec!["index.js", "types.ts"],
+        "@acme/lib",
+        "index.js",
+      ),
+    ] {
+      assert_eq!(
+        resolve_package(manifest.clone(), &files, specifier).as_deref(),
+        Some(expected),
+        "{specifier} with {manifest}"
+      );
+    }
+  }
+
+  #[test]
+  fn test_root_tsconfig_alias_wins_over_package_exports() {
+    let (tmp, projects) = package_workspace(
+      json!({"exports": {"./feature": "./src/x.ts"}}),
+      &["src/x.ts", "src/aliased.ts"],
+    );
+    let cwd = tmp.path().canonicalize().unwrap();
+    fs::write(
+      cwd.join("tsconfig.base.json"),
+      r#"{ "compilerOptions": { "paths": { "@acme/lib/feature": ["./packages/lib/src/aliased.ts"] } } }"#,
+    )
+    .unwrap();
+
+    assert_eq!(
+      WorkspaceResolver::new(&cwd, projects, vec![])
+        .resolve(Path::new("packages/app/src/main.ts"), "@acme/lib/feature"),
+      Some(PathBuf::from("packages/lib/src/aliased.ts"))
+    );
+  }
+
+  #[test]
+  fn test_package_target_edge_cases() {
+    let files = &["src/index.ts", "src/x.ts", "dist/index.ts"];
+    for (case, manifest, expected) in [
+      (
+        "TypeScript build output is not a source",
+        json!({"exports": "./dist/index.ts"}),
+        "src/index.ts",
+      ),
+      (
+        "an output extension declares the same source",
+        json!({"exports": {"node": "./src/x.ts", "default": "./src/index.js"}}),
+        "src/index.ts",
+      ),
+      (
+        "Node skips an array target outside the package",
+        json!({"exports": ["../lib/dist/wrong.ts", "./src/x.ts"]}),
+        "src/x.ts",
+      ),
+      (
+        "a null condition blocks the ones after it",
+        json!({"exports": {"node": null, "default": "./src/x.ts"}}),
+        "src/index.ts",
+      ),
+      (
+        "a null exports field counts as absent",
+        json!({"exports": null, "main": "./src/x.ts"}),
+        "src/x.ts",
+      ),
+    ] {
+      assert_eq!(
+        resolve_package(manifest, files, "@acme/lib").as_deref(),
+        Some(expected),
+        "{case}"
+      );
+    }
+  }
+
+  #[test]
+  fn test_referenced_tsconfig_alias_wins_over_package_exports() {
+    let (tmp, projects) = package_workspace(
+      json!({"exports": {"./feature": "./src/x.ts"}}),
+      &["src/x.ts", "src/aliased.ts"],
+    );
+    let cwd = tmp.path().canonicalize().unwrap();
+    fs::write(
+      cwd.join("tsconfig.base.json"),
+      r#"{ "files": [], "references": [{ "path": "./packages/app/tsconfig.app.json" }] }"#,
+    )
+    .unwrap();
+    fs::write(
+      cwd.join("packages/app/tsconfig.app.json"),
+      r#"{ "compilerOptions": { "composite": true, "paths": { "@acme/lib/feature": ["../lib/src/aliased.ts"] } }, "include": ["src"] }"#,
+    )
+    .unwrap();
+
+    let resolver = WorkspaceResolver::new(&cwd, projects, vec![]);
+    let importer = Path::new("packages/app/src/main.ts");
+    assert_eq!(
+      resolver.resolve(importer, "@acme/lib/feature"),
+      Some(PathBuf::from("packages/lib/src/aliased.ts"))
+    );
+  }
+
+  #[test]
+  fn test_dot_prefixed_file_is_a_source() {
+    assert_eq!(
+      resolve_package(
+        json!({"exports": {"./feature": "./src/.runtime.ts"}}),
+        &["src/.runtime.ts", "src/feature.ts"],
+        "@acme/lib/feature",
+      )
+      .as_deref(),
+      Some("src/.runtime.ts")
+    );
+  }
+
+  #[test]
+  fn test_invalid_export_target_is_never_a_fallback() {
+    assert_eq!(
+      resolve_package(
+        json!({"exports": ["../lib/src/wrong.ts", "./dist/right.js"]}),
+        &["src/wrong.ts", "dist/right.js"],
+        "@acme/lib",
+      )
+      .as_deref(),
+      Some("dist/right.js")
+    );
+  }
+
+  #[test]
+  fn test_import_index_follows_package_exports() {
+    let (tmp, projects) = package_workspace(
+      json!({"exports": {"./feature": "./src/x.ts"}}),
+      &["src/x.ts"],
+    );
+    let cwd = tmp.path().canonicalize().unwrap();
+    let profiler = std::sync::Arc::new(crate::profiler::Profiler::new(false));
+    let analyzer = crate::semantic::WorkspaceAnalyzer::new(projects, &cwd, profiler).unwrap();
+
+    let importers = &analyzer.import_index[&(PathBuf::from("packages/lib/src/x.ts"), "v".into())];
+    assert_eq!(importers[0].0, PathBuf::from("packages/app/src/main.ts"));
   }
 }

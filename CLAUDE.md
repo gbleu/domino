@@ -247,7 +247,10 @@ reflect the order features were added, not execution order (`Step 6` appears twi
   workspace files from each project root's `package.json` — longest `name` prefix, then `exports` (exact,
   conditional, `*` patterns; every conditional target is returned since consumer conditions are unknown), or
   `<root>/<subpath>` when there is no `exports`. Used by the asset finder so a package-name side-effect
-  import (`import "@scope/ui/styles/x.css"`) marks its importer affected
+  import (`import "@scope/ui/styles/x.css"`) marks its importer affected. `WorkspaceResolver` uses it for
+  modules too: the target Node would pick wins over the name-to-`src/` alias when it is a source file
+  and the alias did not already reach another declared target. A tsconfig alias wins over both, and build
+  output (`dist/`) is used only when nothing else resolves
 - **`src/lockfile.rs`**: Lockfile diffing for npm/yarn/pnpm/bun - detects changed direct
   dependencies, builds a reverse dependency graph for transitive impact, then maps results to the
   source files importing them. Refuses lockfiles over 256 MB to avoid OOM on constrained CI runners
